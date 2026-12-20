@@ -1,0 +1,211 @@
+{
+  "name": "Incident Notifier v1 (Azure DevOps Webhook)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "azure-devops-incidents",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        -336,
+        -304
+      ],
+      "id": "10000000-0000-4000-8000-000000000101",
+      "name": "Webhook - Azure DevOps",
+      "notesInFlow": true,
+      "notes": "Recebe eventos Service Hook do Azure DevOps (workitem.created e workitem.updated)."
+    },
+    {
+      "parameters": {
+        "jsCode": "// ─────────────────────────────────────────────────────────────────────────────\n// CODE NODE: Processa eventos de Webhook do Azure DevOps (Work Items),\n// aplica regras de roteamento (canal vs chat privado) e monta Adaptive Card v1.4.\n// ─────────────────────────────────────────────────────────────────────────────\n\nconst parseEnvJson = (raw, fallback) => {\n    if (!raw) return fallback;\n    try { return JSON.parse(raw); } catch { return fallback; }\n};\n\nlet env = {};\ntry { env = $env || {}; } catch { env = {}; }\n\n// Proteção contra payloads vazios (ex.: ping de verificação do Service Hook)\nconst body = $input.first().json.body || {};\nconst resource = body.resource || {};\n\nif (!resource.id && !resource.workItemId) {\n    return { route: \"ignorar\", webhookUrl: null, card: null };\n}\n\nconst eventType = body.eventType || (resource.revision ? \"workitem.updated\" : \"workitem.created\");\nconst isCreated = eventType === \"workitem.created\";\nconst isUpdated = eventType === \"workitem.updated\";\n\nconst fields = isUpdated ? resource.revision?.fields || {} : resource.fields || {};\nconst changes = isUpdated ? resource.fields || {} : null;\n\nconst id = isUpdated ? resource.workItemId : resource.id;\n\n// Truncamento defensivo para evitar erro 413 (Request Entity Too Large) no Teams/Power Automate\nconst tituloBruto = fields[\"System.Title\"] || \"Sem título\";\nconst titulo = (tituloBruto.length > 120 ? tituloBruto.substring(0, 120) + \"...\" : tituloBruto)\n    .replace(/\\[/g, \"(\")\n    .replace(/\\]/g, \")\");\n\nconst areaPath = fields[\"System.AreaPath\"] || \"\";\nconst statusAtual = fields[\"System.State\"] || \"N/A\";\nconst mudouEstado = isUpdated && !!changes?.[\"System.State\"];\nconst statusAntigo = changes?.[\"System.State\"]?.oldValue || \"N/A\";\nconst statusNovo = mudouEstado ? changes[\"System.State\"].newValue : statusAtual;\nconst autor = isCreated ? fields[\"System.CreatedBy\"] : fields[\"System.ChangedBy\"];\n\n// ── DETECÇÃO DA TAG DE TRIAGEM (ex.: Triagem) ───────────────────────\nconst TAG_TRIAGEM = (env.TRIAGE_LABEL || \"Triagem\").toLowerCase();\nconst tagsAntigas = changes?.[\"System.Tags\"]?.oldValue || \"\";\nconst tagsNovas = changes?.[\"System.Tags\"]?.newValue || \"\";\n\n// Tags do Azure DevOps chegam separadas por \";\" -> comparação exata evita falsos positivos (ex.: \"Triagem2\")\nconst parseTags = s => (s || \"\").split(\";\").map(t => t.trim().toLowerCase()).filter(Boolean);\nconst tagTriagemAdicionada = isUpdated\n    && parseTags(tagsNovas).includes(TAG_TRIAGEM)\n    && !parseTags(tagsAntigas).includes(TAG_TRIAGEM);\nconst temTagTriagem = parseTags(changes?.[\"System.Tags\"] ? tagsNovas : fields[\"System.Tags\"]).includes(TAG_TRIAGEM);\n\n// ── STATUS DE ENCERRAMENTO ─────────────────────────────────────\nconst STATUS_FINALIZADO = \"Closed\";\nconst STATUS_REMOVIDO = \"Removed\";\n\n// ── CONFIGURAÇÃO VIA VARIÁVEIS DE AMBIENTE (COM MOCKS DIDÁTICOS) ──\nconst AZURE_ORG_URL = (env.AZURE_DEVOPS_ORG_URL || \"https://dev.azure.com/exemplo-org\").replace(/\\/+$/, \"\");\n\nconst WEBHOOK_CANAL_INCIDENTES = env.TEAMS_WEBHOOK_INCIDENTS_CHANNEL || \"https://api.exemplo.com/webhooks/teams-incidents-channel\";\nconst WEBHOOK_CANAL_FALLBACK = env.TEAMS_WEBHOOK_FALLBACK_CHANNEL || \"https://api.exemplo.com/webhooks/teams-fallback-channel\";\n\nconst mapUsuarios = parseEnvJson(env.TEAMS_USERS_JSON, {\n    \"Ana Silva\": \"00000000-0000-4000-8000-000000000001\",\n    \"Bruno Costa\": \"00000000-0000-4000-8000-000000000002\",\n    \"Carla Dias\": \"00000000-0000-4000-8000-000000000003\",\n    \"Diego Lima\": \"00000000-0000-4000-8000-000000000004\",\n    \"Elena Rocha\": \"00000000-0000-4000-8000-000000000005\"\n});\n\nconst mapWebhooksPrivados = parseEnvJson(env.TEAMS_PRIVATE_WEBHOOKS_JSON, {\n    \"Ana Silva\": \"https://api.exemplo.com/webhooks/teams-private-ana\",\n    \"Bruno Costa\": \"https://api.exemplo.com/webhooks/teams-private-bruno\"\n});\n\n// Catálogo fictício de produtos para roteamento e menções\nconst PRODUTOS = [\n    { area: \"Star Platform\",   projetoUrl: \"Star%20Platform\",   nome: \"Star Platform\",   cor: \"accent\",    emoji: \"🔵\", responsaveis: [\"Carla Dias\"] },\n    { area: \"Billing Suite\",   projetoUrl: \"Billing%20Suite\",   nome: \"Billing Suite\",   cor: \"good\",      emoji: \"🟢\", responsaveis: [\"Carla Dias\", \"Diego Lima\"] },\n    { area: \"Customer Portal\", projetoUrl: \"Customer%20Portal\", nome: \"Customer Portal\", cor: \"attention\", emoji: \"🟠\", responsaveis: [\"Diego Lima\", \"Elena Rocha\"] },\n    { area: \"Analytics Hub\",   projetoUrl: \"Analytics%20Hub\",   nome: \"Analytics Hub\",   cor: \"emphasis\",  emoji: \"🟣\", responsaveis: [\"Elena Rocha\"] }\n];\n\nfunction extrairNome(campoBruto) {\n    if (!campoBruto) return \"\";\n    const limpo = campoBruto.includes(\"<\") ? campoBruto.split(\"<\")[0].trim() : campoBruto;\n    return limpo.replace(/\"/g, \"\").trim();\n}\n\nfunction buscarIdTeams(nome) {\n    if (!nome) return null;\n    for (const [nomeMap, idMap] of Object.entries(mapUsuarios)) {\n        if (nome.includes(nomeMap)) return { nomeMap, id: idMap };\n    }\n    return null;\n}\n\nfunction buscarResponsaveisProduto(nomes) {\n    return (nomes || [])\n        .map(n => mapUsuarios[n] ? { nomeMap: n, id: mapUsuarios[n] } : null)\n        .filter(Boolean);\n}\n\nconst criadorNome = extrairNome(fields[\"System.CreatedBy\"]);\nconst responsavelNome = extrairNome(fields[\"System.AssignedTo\"]) || \"Não atribuído\";\nconst autorNome = extrairNome(autor) || \"N/A\";\n\nconst riskMap = { \"1 - High\": \"Alto\", \"2 - Medium\": \"Médio\", \"3 - Low\": \"Baixo\" };\nconst risco = riskMap[fields[\"Microsoft.VSTS.Common.Risk\"]] || fields[\"Microsoft.VSTS.Common.Risk\"] || \"N/A\";\n\nconst produto = PRODUTOS.find(p => areaPath.startsWith(p.area)) || {\n    nome: areaPath || \"Sem produto\",\n    cor: \"default\",\n    emoji: \"📦\",\n    responsaveis: [],\n    projetoUrl: \"\"\n};\n\nconst link = produto.projetoUrl\n    ? `${AZURE_ORG_URL}/${produto.projetoUrl}/_workitems/edit/${id}`\n    : `${AZURE_ORG_URL}/_workitems/edit/${id}`;\n\nconst responsaveisProdutoMencao = (isCreated || tagTriagemAdicionada)\n    ? buscarResponsaveisProduto(produto.responsaveis)\n    : [];\n\n// ── DECISÃO DE ROTA E EARLY RETURN ─────────────────────────────\nlet route = \"ignorar\";\nlet webhookUrl = null;\nlet mencaoTeams = null;\n\nif (isCreated) {\n    route = \"grupo\";\n    webhookUrl = WEBHOOK_CANAL_INCIDENTES;\n} else if (mudouEstado && (statusNovo === STATUS_FINALIZADO || statusNovo === STATUS_REMOVIDO)) {\n    // PRIORIDADE 1: encerramento/remoção -> chat privado do criador (prevalece sobre adição de tag na mesma revisão)\n    const destino = buscarIdTeams(criadorNome);\n    if (destino && mapWebhooksPrivados[destino.nomeMap]) {\n        route = \"privado\";\n        webhookUrl = mapWebhooksPrivados[destino.nomeMap];\n        mencaoTeams = { nome: destino.nomeMap, id: destino.id };\n    } else if (temTagTriagem) {\n        route = \"grupo\";\n        webhookUrl = WEBHOOK_CANAL_FALLBACK;\n    }\n} else if (tagTriagemAdicionada) {\n    // PRIORIDADE 2: tag de triagem adicionada -> mesmo canal da criação de incidentes\n    route = \"grupo\";\n    webhookUrl = WEBHOOK_CANAL_INCIDENTES;\n}\n\nif (route === \"ignorar\") {\n    return { route, webhookUrl: null, card: null };\n}\n\n// ── MONTAGEM DO ADAPTIVE CARD v1.4 ─────────────────────────────\nfunction montarFatos(extra) {\n    return [{ title: \"Produto:\", value: `${produto.emoji} ${produto.nome}` }, ...extra];\n}\n\nfunction montarCard(faixa, colItems, entities) {\n    const card = {\n        type: \"AdaptiveCard\",\n        version: \"1.4\",\n        body: [{\n            type: \"ColumnSet\",\n            columns: [\n                { type: \"Column\", width: \"6px\", style: faixa, items: [] },\n                { type: \"Column\", width: \"stretch\", items: colItems }\n            ]\n        }],\n        actions: [{ type: \"Action.OpenUrl\", title: \"Abrir no Azure DevOps\", url: link }]\n    };\n    if (entities.length > 0) {\n        card.msteams = {\n            entities: entities.map(e => ({\n                type: \"mention\",\n                text: `<at>${e.nome}</at>`,\n                mentioned: { id: e.id, name: e.nome }\n            }))\n        };\n    }\n    return card;\n}\n\nlet card;\n\nif (isCreated) {\n    const colItems = [\n        { type: \"TextBlock\", text: \"✦ NOVO\", size: \"Small\", weight: \"Bolder\", color: \"Attention\", spacing: \"None\" },\n        { type: \"TextBlock\", text: \"⚠️ Incidente Criado\", size: \"Medium\", weight: \"Bolder\", color: \"Attention\" },\n        { type: \"TextBlock\", text: `[#${id} - ${titulo}](${link})`, wrap: true, weight: \"Bolder\", size: \"Large\", spacing: \"Small\" }\n    ];\n\n    // Menções fora do FactSet evitam falha \"attachments is null\" no Power Automate\n    if (responsaveisProdutoMencao.length > 0) {\n        const textoMencoes = responsaveisProdutoMencao.map(r => `<at>${r.nomeMap}</at>`).join(\" e \");\n        colItems.push({\n            type: \"TextBlock\",\n            text: `**Responsável(is) do produto:** ${textoMencoes}`,\n            wrap: true,\n            spacing: \"Small\"\n        });\n    }\n\n    colItems.push({\n        type: \"FactSet\",\n        spacing: \"Medium\",\n        facts: montarFatos([\n            { title: \"Responsável:\", value: responsavelNome },\n            { title: \"Risco:\", value: risco },\n            { title: \"Criado por:\", value: autorNome }\n        ])\n    });\n\n    card = montarCard(\n        \"attention\",\n        colItems,\n        responsaveisProdutoMencao.map(r => ({ nome: r.nomeMap, id: r.id }))\n    );\n} else {\n    const isClosed = mudouEstado && statusNovo === STATUS_FINALIZADO;\n    const isRemoved = mudouEstado && statusNovo === STATUS_REMOVIDO;\n    const mostrarTag = tagTriagemAdicionada && !isClosed && !isRemoved;\n\n    let tituloCard = \"📢 Incidente Atualizado\";\n    let corTitulo = \"Accent\";\n    let corFaixaCard = produto.cor;\n\n    if (isClosed) {\n        tituloCard = \"✅ Incidente Fechado\"; corTitulo = \"Good\"; corFaixaCard = \"good\";\n    } else if (isRemoved) {\n        tituloCard = \"🗑️ Incidente Removido\"; corTitulo = \"Attention\"; corFaixaCard = \"attention\";\n    } else if (mostrarTag) {\n        tituloCard = `🏷️ Tag ${TAG_TRIAGEM.toUpperCase()} Adicionada`; corTitulo = \"Attention\"; corFaixaCard = \"attention\";\n    }\n\n    const fatosAtualizados = mostrarTag ? montarFatos([\n        { title: \"Responsável:\", value: responsavelNome },\n        { title: \"Risco:\", value: risco },\n        { title: \"Criado por:\", value: criadorNome || \"N/A\" },\n        { title: \"Tags:\", value: tagsNovas || fields[\"System.Tags\"] || \"N/A\" }\n    ]) : montarFatos([\n        { title: \"Alterado por:\", value: autorNome },\n        { title: \"Status anterior:\", value: statusAntigo },\n        { title: \"Novo status:\", value: `**${statusNovo}**` }\n    ]);\n\n    const colItems = [\n        { type: \"TextBlock\", text: tituloCard, size: \"Medium\", weight: \"Bolder\", color: corTitulo },\n        { type: \"TextBlock\", text: `[#${id} - ${titulo}](${link})`, wrap: true, weight: \"Bolder\", size: \"Large\", spacing: \"Small\" }\n    ];\n\n    let entities = [];\n    if (mostrarTag && responsaveisProdutoMencao.length > 0) {\n        const textoMencoes = responsaveisProdutoMencao.map(r => `<at>${r.nomeMap}</at>`).join(\" e \");\n        colItems.push({\n            type: \"TextBlock\",\n            text: `**Responsável(is) do produto:** ${textoMencoes}`,\n            wrap: true,\n            spacing: \"Small\"\n        });\n        entities = responsaveisProdutoMencao.map(r => ({ nome: r.nomeMap, id: r.id }));\n    } else if ((isClosed || isRemoved) && mencaoTeams) {\n        colItems.push({\n            type: \"TextBlock\",\n            text: `**Criador:** <at>${mencaoTeams.nome}</at>`,\n            wrap: true,\n            spacing: \"Small\"\n        });\n        entities = [mencaoTeams];\n    }\n\n    colItems.push({ type: \"FactSet\", spacing: \"Medium\", facts: fatosAtualizados });\n    card = montarCard(corFaixaCard, colItems, entities);\n}\n\nreturn { route, webhookUrl, card };\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -112,
+        -304
+      ],
+      "id": "10000000-0000-4000-8000-000000000102",
+      "name": "Processar Evento e Montar Card",
+      "notesInFlow": true,
+      "notes": "Normaliza o payload do Azure DevOps, decide a rota (grupo, privado ou ignorar) e constrói o Adaptive Card v1.4."
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "id": "10000000-0000-4000-8000-000000000111",
+                    "leftValue": "={{ $json.route }}",
+                    "rightValue": "grupo",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "grupo"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "id": "10000000-0000-4000-8000-000000000112",
+                    "leftValue": "={{ $json.route }}",
+                    "rightValue": "privado",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "privado"
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra"
+        }
+      },
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.4,
+      "position": [
+        112,
+        -320
+      ],
+      "id": "10000000-0000-4000-8000-000000000103",
+      "name": "Roteador - Canal vs Privado"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.webhookUrl }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $json.card }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        368,
+        -464
+      ],
+      "id": "10000000-0000-4000-8000-000000000104",
+      "name": "Enviar - Canal de Incidentes",
+      "retryOnFail": true
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.webhookUrl }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $json.card }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        368,
+        -304
+      ],
+      "id": "10000000-0000-4000-8000-000000000105",
+      "name": "Enviar - Chat Privado",
+      "retryOnFail": true
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        368,
+        -160
+      ],
+      "id": "10000000-0000-4000-8000-000000000106",
+      "name": "Ignorar Evento"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Webhook - Azure DevOps": {
+      "main": [
+        [
+          {
+            "node": "Processar Evento e Montar Card",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Processar Evento e Montar Card": {
+      "main": [
+        [
+          {
+            "node": "Roteador - Canal vs Privado",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Roteador - Canal vs Privado": {
+      "main": [
+        [
+          {
+            "node": "Enviar - Canal de Incidentes",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Enviar - Chat Privado",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Ignorar Evento",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "timezone": "UTC",
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "tags": []
+}

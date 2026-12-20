@@ -1,0 +1,310 @@
+{
+  "name": "Incident Notifier v2 (Linear GraphQL Polling)",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "*/5 9-18 * * 1-5"
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        160
+      ],
+      "id": "20000000-0000-4000-8000-000000000201",
+      "name": "Agendamento - Polling 5 min",
+      "notesInFlow": true,
+      "notes": "Executa a cada 5 minutos em horário comercial (seg-sex). O workflow precisa estar ATIVO para persistir o estado em $getWorkflowStaticData."
+    },
+    {
+      "parameters": {
+        "mode": "raw",
+        "jsonOutput": "={\n  \"labelIncidente\": \"{{ $env.INCIDENT_LABEL || 'Incident' }}\",\n  \"labelTriagem\": \"{{ $env.TRIAGE_LABEL || 'Triagem' }}\",\n  \"estadosEncerrados\": [\n    \"Done\",\n    \"Canceled\",\n    \"Duplicate\"\n  ],\n  \"janelaEncerradasHoras\": {{ Number($env.CLOSED_WINDOW_HOURS || 24) }}\n}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        224,
+        160
+      ],
+      "id": "20000000-0000-4000-8000-000000000202",
+      "name": "Config - Filtros de Consulta",
+      "notesInFlow": true,
+      "notes": "Define labels de incidente/triagem, estados de encerramento e janela de busca em horas (configuráveis via variáveis de ambiente)."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.linear.app/graphql",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ query: \"query($inc: String!, $tri: String!, $fim: [String!]) { abertas: issues(first: 250, orderBy: createdAt, filter: { and: [ { labels: { name: { eq: $inc } } }, { labels: { name: { eq: $tri } } }, { state: { type: { nin: [\\\"completed\\\", \\\"canceled\\\"] } } }, { state: { name: { nin: $fim } } } ] }) { nodes { id identifier title url priority createdAt updatedAt assignee { name displayName } creator { name displayName } state { name type } labels { nodes { name } } } } encerradas: issues(first: 100, orderBy: updatedAt, filter: { and: [ { labels: { name: { eq: $inc } } }, { updatedAt: { gt: \\\"\" + new Date(Date.now() - $json.janelaEncerradasHoras * 3600000).toISOString() + \"\\\" } }, { or: [ { state: { type: { in: [\\\"completed\\\", \\\"canceled\\\"] } } }, { state: { name: { in: $fim } } } ] } ] }) { nodes { id identifier title url priority createdAt updatedAt assignee { name displayName } creator { name displayName } state { name type } labels { nodes { name } } } } }\", variables: { inc: $json.labelIncidente, tri: $json.labelTriagem, fim: $json.estadosEncerrados } }) }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        448,
+        160
+      ],
+      "id": "20000000-0000-4000-8000-000000000203",
+      "name": "Linear - Buscar Incidentes (GraphQL)",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "notesInFlow": true,
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "LINEAR_CREDENTIAL_ID",
+          "name": "Linear API Key (Header Auth)"
+        }
+      },
+      "notes": "1 consulta GraphQL com dois aliases: 'abertas' (Incident + Triagem, ativas) e 'encerradas' (Incident, fechadas na janela configurada). Credencial: Header Auth (Authorization = API Key do Linear)."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Falha de forma explícita se o Linear retornar erro (GraphQL responde HTTP 200 mesmo com erro).\n// Evita silenciar problemas de API Key, rate limit ou mudança de schema.\nconst r = $input.first().json;\nif (r.errors?.length) {\n    throw new Error(\"Linear GraphQL retornou erro: \" + JSON.stringify(r.errors).slice(0, 500));\n}\nif (!r.data?.abertas || !r.data?.encerradas) {\n    throw new Error(\"Resposta inesperada do Linear (campos data.abertas / data.encerradas ausentes)\");\n}\nreturn [{ json: r }];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        672,
+        160
+      ],
+      "id": "20000000-0000-4000-8000-000000000204",
+      "name": "Linear - Validar Resposta GraphQL"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ─────────────────────────────────────────────────────────────────────────────\n// DETECTA MUDANÇAS NOS INCIDENTES (Stateful Polling) E MONTA ADAPTIVE CARDS v1.4\n//\n// Funcionamento: a cada ciclo o Linear retorna em 1 consulta GraphQL:\n//   - \"abertas\":    issues abertas com labels Incident + Triagem\n//   - \"encerradas\": issues (label Incident) encerradas dentro da janela configurada\n// O nó compara o snapshot atual com o estado persistido em $getWorkflowStaticData:\n//   • Incidente Criado            : aberta com Incident + Triagem + produto, ainda não avisada\n//   • Fechado/Cancelado/Duplicado : encerrada, ainda não avisada\n//\n// PRIMEIRA EXECUÇÃO (baseline): memoriza o estado atual sem enviar spam.\n// A memória só persiste em execuções do agendamento (workflow ATIVO), não em testes manuais.\n// ─────────────────────────────────────────────────────────────────────────────\n\nconst parseEnvJson = (raw, fallback) => {\n    if (!raw) return fallback;\n    try { return JSON.parse(raw); } catch { return fallback; }\n};\n\nlet env = {};\ntry { env = $env || {}; } catch { env = {}; }\n\nconst filtros = $(\"Config - Filtros de Consulta\").first().json || {};\n\n// ── CONFIGURAÇÃO ───────────────────────────────────────────────\nconst LABEL_INCIDENT = filtros.labelIncidente || env.INCIDENT_LABEL || \"Incident\";\nconst LABEL_TRIAGEM = filtros.labelTriagem || env.TRIAGE_LABEL || \"Triagem\";\nconst ENVIAR_NA_PRIMEIRA_EXECUCAO = String(env.NOTIFY_ON_FIRST_RUN || \"false\").toLowerCase() === \"true\";\nconst RETENCAO_DIAS = Number(env.RETENTION_DAYS || 14);\n\n// Fluxo genérico de estados (ex.: Backlog > In Progress > QA > Done; Canceled/Duplicate encerram de qualquer etapa)\nconst ESTADOS_DONE = [\"Done\"];\nconst ESTADOS_CANCELADOS = [\"Canceled\", \"Cancelled\", \"Duplicate\"];\n\n// Catálogo fictício de produtos:\n// - Produtos sem prefixo (ex.: Analytics Hub) têm precedência quando resolvidos via label.\n// - Caso não haja label de produto, tenta identificar pelo prefixo do identifier (ex.: STAR-101 -> STAR).\nconst PRODUTOS = [\n    { match: [\"Star Platform\", \"Star\"],      prefixos: [\"STAR\"], nome: \"Star Platform\",   cor: \"accent\",    emoji: \"🔵\", responsaveis: [\"Carla Dias\"] },\n    { match: [\"Billing Suite\", \"Billing\"],   prefixos: [\"BILL\"], nome: \"Billing Suite\",   cor: \"good\",      emoji: \"🟢\", responsaveis: [\"Carla Dias\", \"Diego Lima\"] },\n    { match: [\"Customer Portal\", \"Portal\"],  prefixos: [\"PORT\"], nome: \"Customer Portal\", cor: \"attention\", emoji: \"🟠\", responsaveis: [\"Diego Lima\", \"Elena Rocha\"] },\n    { match: [\"Analytics Hub\", \"Analytics\"],                     nome: \"Analytics Hub\",   cor: \"emphasis\",  emoji: \"🟣\", responsaveis: [\"Elena Rocha\"] }\n];\n\n// ── USUÁRIOS E WEBHOOKS VIA VARIÁVEIS DE AMBIENTE (COM MOCKS) ──\nconst mapUsuarios = parseEnvJson(env.TEAMS_USERS_JSON, {\n    \"Ana Silva\": \"00000000-0000-4000-8000-000000000001\",\n    \"Bruno Costa\": \"00000000-0000-4000-8000-000000000002\",\n    \"Carla Dias\": \"00000000-0000-4000-8000-000000000003\",\n    \"Diego Lima\": \"00000000-0000-4000-8000-000000000004\",\n    \"Elena Rocha\": \"00000000-0000-4000-8000-000000000005\"\n});\n\nconst mapWebhooksPrivados = parseEnvJson(env.TEAMS_PRIVATE_WEBHOOKS_JSON, {\n    \"Ana Silva\": \"https://api.exemplo.com/webhooks/teams-private-ana\",\n    \"Bruno Costa\": \"https://api.exemplo.com/webhooks/teams-private-bruno\"\n});\n\nconst WEBHOOK_CANAL_INCIDENTES = env.TEAMS_WEBHOOK_INCIDENTS_CHANNEL || \"https://api.exemplo.com/webhooks/teams-incidents-channel\";\nconst WEBHOOK_CANAL_FALLBACK = env.TEAMS_WEBHOOK_FALLBACK_CHANNEL || \"https://api.exemplo.com/webhooks/teams-fallback-channel\";\n\nfunction buscarIdTeams(nome) {\n    if (!nome) return null;\n    for (const [nomeMap, idMap] of Object.entries(mapUsuarios)) {\n        if (nome.includes(nomeMap)) return { nomeMap, id: idMap };\n    }\n    return null;\n}\n\nfunction buscarResponsaveisProduto(nomes) {\n    return (nomes || [])\n        .map(n => mapUsuarios[n] ? { nomeMap: n, id: mapUsuarios[n] } : null)\n        .filter(Boolean);\n}\n\n// ── AUXILIARES ─────────────────────────────────────────────────\nconst slug = s => (s || \"\").toLowerCase().replace(/[^a-z0-9]/g, \"\");\nconst limpar = s => (s || \"\").replace(/\"/g, \"\").trim();\nconst PRIORIDADES = { 0: \"Sem prioridade\", 1: \"Urgente\", 2: \"Alto\", 3: \"Médio\", 4: \"Baixo\" };\n\nconst produtoDaLabel = nomeLabel => PRODUTOS.find(p => p.match.some(m => slug(m) === slug(nomeLabel)));\n\nfunction produtoDe(inc) {\n    const nomes = (inc.labels?.nodes || []).map(l => l.name);\n    const dasLabels = [...new Set(nomes.map(produtoDaLabel).filter(Boolean))];\n    const porLabel = dasLabels.find(p => !(p.prefixos || []).length) || dasLabels[0] || null;\n    if (porLabel) return porLabel;\n    const prefixo = String((inc.identifier || \"\").split(\"-\")[0]).toUpperCase();\n    return PRODUTOS.find(p => (p.prefixos || []).some(x => x.toUpperCase() === prefixo)) || null;\n}\n\nconst temLabel = (inc, nome) => (inc.labels?.nodes || []).some(l => slug(l.name) === slug(nome));\n\nfunction textoTitulo(inc) {\n    const t = inc.title || \"Sem título\";\n    return (t.length > 120 ? t.substring(0, 120) + \"...\" : t).replace(/\\[/g, \"(\").replace(/\\]/g, \")\");\n}\n\nfunction montarCard(faixa, colItems, entities, link) {\n    const card = {\n        type: \"AdaptiveCard\",\n        version: \"1.4\",\n        body: [{\n            type: \"ColumnSet\",\n            columns: [\n                { type: \"Column\", width: \"6px\", style: faixa, items: [] },\n                { type: \"Column\", width: \"stretch\", items: colItems }\n            ]\n        }],\n        actions: [{ type: \"Action.OpenUrl\", title: \"Abrir no Linear\", url: link }]\n    };\n    if (entities.length) {\n        card.msteams = {\n            entities: entities.map(e => ({\n                type: \"mention\",\n                text: `<at>${e.nome}</at>`,\n                mentioned: { id: e.id, name: e.nome }\n            }))\n        };\n    }\n    return card;\n}\n\nconst SEM_PRODUTO = { nome: \"Sem produto\", cor: \"default\", emoji: \"📦\", responsaveis: [] };\n\n// ── CARD: INCIDENTE CRIADO ─────────────────────────────────────\nfunction cardCriacao(inc, produto) {\n    const resp = buscarResponsaveisProduto(produto.responsaveis);\n    const prioridade = PRIORIDADES[inc.priority] ?? \"N/A\";\n    const colItems = [\n        { type: \"TextBlock\", text: \"✦ NOVO\", size: \"Small\", weight: \"Bolder\", color: \"Attention\", spacing: \"None\" },\n        { type: \"TextBlock\", text: \"⚠️ Incidente Criado\", size: \"Medium\", weight: \"Bolder\", color: \"Attention\" },\n        { type: \"TextBlock\", text: `[#${inc.identifier} - ${textoTitulo(inc)}](${inc.url})`, wrap: true, weight: \"Bolder\", size: \"Large\", spacing: \"Small\" }\n    ];\n    // Menções fora do FactSet (evita erro \"attachments is null\" no Power Automate)\n    if (resp.length > 0) {\n        colItems.push({\n            type: \"TextBlock\",\n            text: `**Responsável(is) do produto:** ${resp.map(r => `<at>${r.nomeMap}</at>`).join(\" e \")}`,\n            wrap: true,\n            spacing: \"Small\"\n        });\n    }\n    colItems.push({\n        type: \"FactSet\",\n        spacing: \"Medium\",\n        facts: [\n            { title: \"Produto:\", value: `${produto.emoji}${produto.nome}` },\n            { title: \"Responsável:\", value: limpar(inc.assignee?.name) || \"Não atribuído\" },\n            { title: \"Prioridade:\", value: prioridade },\n            { title: \"Criado por:\", value: limpar(inc.creator?.name) || \"N/A\" }\n        ]\n    });\n    return montarCard(\"attention\", colItems, resp.map(r => ({ nome: r.nomeMap, id: r.id })), inc.url);\n}\n\n// ── CARD: INCIDENTE ENCERRADO (Fechado / Cancelado / Duplicado) ──\nfunction cardEncerramento(inc, produto, tipo, statusAnterior, mencao) {\n    const cfg = {\n        done:      { titulo: \"✅ Incidente Fechado\",   cor: \"Good\",      faixa: \"good\" },\n        cancelado: { titulo: \"🚫 Incidente Cancelado\", cor: \"Attention\", faixa: \"attention\" },\n        duplicado: { titulo: \"🔁 Incidente Duplicado\", cor: \"Attention\", faixa: \"attention\" }\n    }[tipo];\n    const colItems = [\n        { type: \"TextBlock\", text: cfg.titulo, size: \"Medium\", weight: \"Bolder\", color: cfg.cor },\n        { type: \"TextBlock\", text: `[#${inc.identifier} - ${textoTitulo(inc)}](${inc.url})`, wrap: true, weight: \"Bolder\", size: \"Large\", spacing: \"Small\" }\n    ];\n    if (mencao) {\n        colItems.push({\n            type: \"TextBlock\",\n            text: `**Criador:** <at>${mencao.nome}</at>`,\n            wrap: true,\n            spacing: \"Small\"\n        });\n    }\n    colItems.push({\n        type: \"FactSet\",\n        spacing: \"Medium\",\n        facts: [\n            { title: \"Produto:\", value: `${produto.emoji}${produto.nome}` },\n            { title: \"Responsável:\", value: limpar(inc.assignee?.name) || \"Não atribuído\" },\n            { title: \"Status anterior:\", value: statusAnterior || \"N/A\" },\n            { title: \"Novo status:\", value: `**${inc.state?.name || \"N/A\"}**` }\n        ]\n    });\n    return montarCard(cfg.faixa, colItems, mencao ? [mencao] : [], inc.url);\n}\n\n// ── MEMÓRIA ESTÁTICA DO WORKFLOW ───────────────────────────────\nconst estatico = $getWorkflowStaticData(\"global\");\nestatico.incidentes = estatico.incidentes || {};\nconst memoria = estatico.incidentes; // { \"STAR-101\": { notificado, fechadoNotificado, estado, visto } }\nconst baseline = !estatico.inicializado && !ENVIAR_NA_PRIMEIRA_EXECUCAO;\nconst agora = new Date().toISOString();\n\nconst resposta = $input.first().json.data || {};\nconst abertas = resposta.abertas?.nodes || [];\nconst encerradas = resposta.encerradas?.nodes || [];\nconst saidas = [];\n\n// ── 1) ABERTAS: incidente novo com Incident + Triagem + produto ─────\nfor (const inc of abertas) {\n    const chave = inc.identifier;\n    const antes = memoria[chave];\n    const produto = produtoDe(inc);\n    const qualifica = temLabel(inc, LABEL_INCIDENT) && temLabel(inc, LABEL_TRIAGEM) && !!produto;\n\n    if (qualifica && !(antes && antes.notificado) && !baseline) {\n        saidas.push({\n            json: {\n                route: \"grupo\",\n                webhookUrl: WEBHOOK_CANAL_INCIDENTES,\n                card: cardCriacao(inc, produto)\n            }\n        });\n    }\n    // Se estava encerrado e foi reaberto, volta a permitir aviso de novo encerramento\n    memoria[chave] = {\n        notificado: !!(antes && antes.notificado) || qualifica,\n        fechadoNotificado: false,\n        estado: inc.state?.name || null,\n        visto: agora\n    };\n}\n\n// ── 2) ENCERRADAS: Done / Canceled / Duplicate ainda não avisadas ──\nfor (const inc of encerradas) {\n    const chave = inc.identifier;\n    const antes = memoria[chave];\n    if (antes && antes.fechadoNotificado) {\n        antes.visto = agora;\n        continue;\n    }\n\n    const nomeEstado = slug(inc.state?.name);\n    const tipoEstado = inc.state?.type;\n    const ehDone = tipoEstado === \"completed\" || ESTADOS_DONE.some(n => slug(n) === nomeEstado);\n    const ehCancel = tipoEstado === \"canceled\" || ESTADOS_CANCELADOS.some(n => slug(n) === nomeEstado);\n    if (!ehDone && !ehCancel) continue;\n\n    if (!baseline) {\n        const produto = produtoDe(inc) || SEM_PRODUTO;\n        const tipo = ehDone && !ehCancel ? \"done\" : (nomeEstado === \"duplicate\" ? \"duplicado\" : \"cancelado\");\n        const criadorNome = limpar(inc.creator?.name);\n        const destino = buscarIdTeams(criadorNome);\n\n        let rota = null, url = null, mencao = null;\n        if (destino && mapWebhooksPrivados[destino.nomeMap]) {\n            rota = \"privado\";\n            url = mapWebhooksPrivados[destino.nomeMap];\n            mencao = { nome: destino.nomeMap, id: destino.id };\n        } else if (temLabel(inc, LABEL_TRIAGEM)) {\n            rota = \"grupo\";\n            url = WEBHOOK_CANAL_FALLBACK;\n        }\n        if (rota) {\n            saidas.push({\n                json: {\n                    route: rota,\n                    webhookUrl: url,\n                    card: cardEncerramento(inc, produto, tipo, antes?.estado, mencao)\n                }\n            });\n        }\n    }\n    memoria[chave] = {\n        notificado: !!(antes && antes.notificado),\n        fechadoNotificado: true,\n        estado: inc.state?.name || null,\n        visto: agora\n    };\n}\n\n// ── 3) GARBAGE COLLECTION: limpa incidentes encerrados antigos ──\nconst limite = Date.now() - RETENCAO_DIAS * 24 * 3600 * 1000;\nfor (const [chave, v] of Object.entries(memoria)) {\n    if (v.fechadoNotificado && Date.parse(v.visto) < limite) {\n        delete memoria[chave];\n    }\n}\nestatico.inicializado = true;\n\nreturn saidas;\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        896,
+        160
+      ],
+      "id": "20000000-0000-4000-8000-000000000205",
+      "name": "Detectar Mudanças e Montar Cards",
+      "notesInFlow": true,
+      "notes": "Compara com $getWorkflowStaticData('global') e emite apenas eventos novos. Na 1ª execução cria o baseline sem enviar alertas."
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "id": "20000000-0000-4000-8000-000000000211",
+                    "leftValue": "={{ $json.route }}",
+                    "rightValue": "grupo",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "grupo"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "id": "20000000-0000-4000-8000-000000000212",
+                    "leftValue": "={{ $json.route }}",
+                    "rightValue": "privado",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "privado"
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra"
+        }
+      },
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.4,
+      "position": [
+        1120,
+        144
+      ],
+      "id": "20000000-0000-4000-8000-000000000206",
+      "name": "Roteador - Canal vs Privado"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.webhookUrl }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $json.card }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        1376,
+        0
+      ],
+      "id": "20000000-0000-4000-8000-000000000207",
+      "name": "Enviar - Canal de Incidentes",
+      "retryOnFail": true
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.webhookUrl }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $json.card }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        1376,
+        160
+      ],
+      "id": "20000000-0000-4000-8000-000000000208",
+      "name": "Enviar - Chat Privado",
+      "retryOnFail": true
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        1376,
+        304
+      ],
+      "id": "20000000-0000-4000-8000-000000000209",
+      "name": "Ignorar Evento"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Agendamento - Polling 5 min": {
+      "main": [
+        [
+          {
+            "node": "Config - Filtros de Consulta",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Config - Filtros de Consulta": {
+      "main": [
+        [
+          {
+            "node": "Linear - Buscar Incidentes (GraphQL)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Linear - Buscar Incidentes (GraphQL)": {
+      "main": [
+        [
+          {
+            "node": "Linear - Validar Resposta GraphQL",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Linear - Validar Resposta GraphQL": {
+      "main": [
+        [
+          {
+            "node": "Detectar Mudanças e Montar Cards",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Detectar Mudanças e Montar Cards": {
+      "main": [
+        [
+          {
+            "node": "Roteador - Canal vs Privado",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Roteador - Canal vs Privado": {
+      "main": [
+        [
+          {
+            "node": "Enviar - Canal de Incidentes",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Enviar - Chat Privado",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Ignorar Evento",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "timezone": "UTC",
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "tags": []
+}

@@ -1,0 +1,29 @@
+# Segredos e variáveis locais
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+
+# Exports brutos do n8n ou dumps com dados reais
+*raw*.json
+*prod*.json
+*private*.json
+exports/
+backups/
+
+# Bancos de dados, logs e temporários
+*.db
+*.sqlite
+*.sqlite3
+*.log
+logs/
+tmp/
+
+# Dependências e arquivos de sistema/IDE
+node_modules/
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
