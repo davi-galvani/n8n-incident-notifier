@@ -63,6 +63,35 @@ flowchart LR
 
 ---
 
+## Estrutura do repositório e Code Nodes
+
+Para facilitar a revisão de código e a leitura da lógica de negócio, os **Code Nodes** embutidos nos workflows foram extraídos para a pasta `scripts/` com formatação limpa:
+
+```text
+n8n-incident-notifier/
+├── workflows/
+│   ├── v1-azure-devops-webhook.json       # Fluxo importável da v1 (Azure DevOps)
+│   └── v2-linear-graphql-polling.json     # Fluxo importável da v2 (Linear)
+├── scripts/
+│   ├── v1-azure-devops/
+│   │   └── process_events_and_build_cards.js
+│   └── v2-linear/
+│       ├── validate_graphql_response.js
+│       └── detect_changes_and_build_cards.js
+├── .env.example
+└── README.md
+```
+
+| Versão | Nó no n8n | Script de referência | Responsabilidade |
+| :--- | :--- | :--- | :--- |
+| **v1** | `Processar Evento e Montar Card` | [`process_events_and_build_cards.js`](scripts/v1-azure-devops/process_events_and_build_cards.js) | Trata payloads do webhook do Azure DevOps, aplica regras de roteamento e monta o Adaptive Card v1.4 |
+| **v2** | `Linear - Validar Resposta GraphQL` | [`validate_graphql_response.js`](scripts/v2-linear/validate_graphql_response.js) | Detecta erros GraphQL retornados sobre HTTP 200 e valida `data.abertas` e `data.encerradas` |
+| **v2** | `Detectar Mudanças e Montar Cards` | [`detect_changes_and_build_cards.js`](scripts/v2-linear/detect_changes_and_build_cards.js) | Gerencia estado via `$getWorkflowStaticData`, detecta aberturas/encerramentos e monta os cards |
+
+> **Nota:** os arquivos em `scripts/` são **espelhos documentais** do código já embutido nos arquivos `.json` da pasta `workflows/`. Eles utilizam APIs internas do runtime do n8n (`$input`, `$env`, `$()`, `$getWorkflowStaticData`) e não devem ser executados isoladamente via Node.js. Para rodar a automação, importe apenas os arquivos de `workflows/`.
+
+---
+
 ## Como importar e configurar no n8n
 
 ### 1. Variáveis de ambiente
